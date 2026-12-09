@@ -10,8 +10,13 @@ export type CapturedError = {
   timestamp: number
 }
 
-export function captureError(error: unknown, source?: string) {
-  reportError(error, source)
+type CaptureOptions = {
+  /** Set false when Sentry already captures this error on its own (global handlers, React root hooks). */
+  report?: boolean
+}
+
+export function captureError(error: unknown, source?: string, options: CaptureOptions = {}) {
+  if (options.report !== false) reportError(error, source)
 
   try {
     const message =
