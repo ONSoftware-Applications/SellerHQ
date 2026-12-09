@@ -1,2 +1,24 @@
 [functions.vicarious-link]
 verify_jwt = false
+
+# Branded auth emails. The live project's templates are set in the Supabase
+# dashboard (Authentication > Emails); these files are the source for them.
+[auth.email.template.confirmation]
+subject = "Confirm your SellerHQ account"
+content_path = "./supabase/templates/confirmation.html"
+
+[auth.email.template.recovery]
+subject = "Reset your SellerHQ password"
+content_path = "./supabase/templates/recovery.html"
+
+[auth.email.template.email_change]
+subject = "Confirm your new email address"
+content_path = "./supabase/templates/email_change.html"
+
+[auth.email.template.magic_link]
+subject = "Your SellerHQ sign-in link"
+content_path = "./supabase/templates/magic_link.html"
+
+[auth.email.template.invite]
+subject = "You've been invited to SellerHQ"
+content_path = "./supabase/templates/invite.html"
