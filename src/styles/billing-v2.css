@@ -302,3 +302,65 @@
     flex-direction: column;
   }
 }
+
+.billing-founding-v2 {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  margin-top: 14px;
+  padding: 11px 13px;
+  border: 1px solid var(--shq-success-border);
+  border-radius: 10px;
+  background: var(--shq-success-bg);
+  color: var(--shq-success-text);
+  font-size: 11px;
+  line-height: 1.45;
+}
+
+.billing-option-price-v2 s {
+  opacity: 0.7;
+}
+
+/* Product-limit upgrade prompt (Inventory) */
+.plan-limit-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  margin: 0 0 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--shq-accent-muted);
+  border-radius: 12px;
+  background: var(--shq-accent-soft);
+  color: var(--shq-ink);
+}
+
+.plan-limit-banner.at-limit {
+  border-color: var(--shq-warning-border);
+  background: var(--shq-warning-bg);
+}
+
+.plan-limit-banner__text {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.plan-limit-banner__text span {
+  color: var(--shq-ink-muted);
+}
+
+.plan-limit-banner .primary-button {
+  flex: none;
+  text-decoration: none;
+}
+
+@media (max-width: 640px) {
+  .plan-limit-banner {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}

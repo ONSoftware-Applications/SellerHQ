@@ -104,7 +104,17 @@ export type Plan = {
   stripePriceAnnualId: string
 }
 
-export const ANNUAL_DISCOUNT = 0.05
+// Annual billing charges 11 months for 12: one month free.
+export const ANNUAL_MONTHS_CHARGED = 11
+export const ANNUAL_DISCOUNT = 1 / 12
+export const ANNUAL_SAVING_LABEL = '1 month free'
+
+// Founding member offer: applied automatically at checkout to monthly plans
+// while spots remain (enforced by the Stripe coupon's redemption limit).
+export const FOUNDING_OFFER = {
+  percentOff: 20,
+  totalSpots: 25,
+} as const
 
 export const PLANS: Plan[] = [
   {
@@ -135,7 +145,7 @@ export const PLANS: Plan[] = [
     tagline: 'For sellers scaling up their stock.',
     monthlyPrice: 5.99,
     stripePriceMonthlyId: 'price_1Tycu8LZEvUFW978bKkCw0RA',
-    stripePriceAnnualId: 'price_1U19gtLZEvUFW978imQZ37q9',
+    stripePriceAnnualId: 'price_1Ukg0kLZEvUFW978PCq504Vd',
     available: [
       'Everything in Basic',
       'Up to 500 products & 2 businesses',
@@ -159,7 +169,7 @@ export const PLANS: Plan[] = [
     monthlyPrice: 10.99,
     highlighted: true,
     stripePriceMonthlyId: 'price_1TycuoLZEvUFW978trVrtQku',
-    stripePriceAnnualId: 'price_1U19kWLZEvUFW978guX6OxPS',
+    stripePriceAnnualId: 'price_1Ukg0kLZEvUFW9784ormOLQ9',
     available: [
       'Everything in Growing',
       'Up to 5,000 products & 5 businesses',
@@ -182,7 +192,7 @@ export const PLANS: Plan[] = [
     tagline: 'For teams and multi-channel sellers.',
     monthlyPrice: 15.99,
     stripePriceMonthlyId: 'price_1TycvULZEvUFW9784K3Yl4X6',
-    stripePriceAnnualId: 'price_1U19lWLZEvUFW978AzxIX8Vi',
+    stripePriceAnnualId: 'price_1Ukg0lLZEvUFW978fcrRxogJ',
     available: [
       'Everything in Pro',
       'Unlimited products & businesses',
@@ -200,12 +210,20 @@ export const PLANS: Plan[] = [
   },
 ]
 
+function roundPence(value: number): number {
+  return Math.round(value * 100) / 100
+}
+
 export function annualTotal(monthlyPrice: number): number {
-  return monthlyPrice * 12 * (1 - ANNUAL_DISCOUNT)
+  return roundPence(monthlyPrice * ANNUAL_MONTHS_CHARGED)
 }
 
 export function annualPerMonth(monthlyPrice: number): number {
-  return monthlyPrice * (1 - ANNUAL_DISCOUNT)
+  return annualTotal(monthlyPrice) / 12
+}
+
+export function foundingMonthlyPrice(monthlyPrice: number): number {
+  return roundPence(monthlyPrice * (1 - FOUNDING_OFFER.percentOff / 100))
 }
 
 export function getPlan(planId: PlanId): Plan {

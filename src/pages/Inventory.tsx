@@ -1,3 +1,4 @@
+import PlanLimitBanner from '../components/PlanLimitBanner'
 import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react'
 import { useNavigate } from 'react-router-dom'
 
@@ -1106,6 +1107,8 @@ const sheetsMarkup = sheets.join('')
           </button>
         </div>
       </div>
+
+      <PlanLimitBanner plan={plan} used={products.length} limit={productLimit} />
 
       {actionError && (
         <div className="inventory-alert">

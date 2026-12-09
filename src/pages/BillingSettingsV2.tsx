@@ -4,14 +4,16 @@ import { useSearchParams } from 'react-router-dom'
 import Icon from '../components/Icon'
 import { useBusiness } from '../hooks/useBusiness'
 import { useCurrency } from '../hooks/useCurrency'
+import { useFoundingOffer } from '../hooks/useFoundingOffer'
 import { useProducts } from '../hooks/useProducts'
 import { useSubscription } from '../hooks/useSubscription'
 import { useToast } from '../hooks/useToast'
 import {
-  ANNUAL_DISCOUNT,
+  ANNUAL_SAVING_LABEL,
   PLANS,
   annualPerMonth,
   annualTotal,
+  foundingMonthlyPrice,
   getPlan,
   type BillingCycle,
   type Plan,
@@ -39,6 +41,8 @@ function BillingSettingsV2() {
   const [cycle, setCycle] = useState<BillingCycle>(billing)
   const [checkingOut, setCheckingOut] = useState<PlanId | null>(null)
   const [openingPortal, setOpeningPortal] = useState(false)
+  const founding = useFoundingOffer()
+  const foundingOpen = Boolean(founding?.active && founding.remaining > 0)
 
   const currentPlan = getPlan(plan)
   const currentIndex = PLAN_ORDER.indexOf(plan)
@@ -174,9 +178,18 @@ function BillingSettingsV2() {
             </div>
             <div className="billing-cycle-v2">
               <button type="button" className={cycle === 'monthly' ? 'active' : ''} onClick={() => setCycle('monthly')}>Monthly</button>
-              <button type="button" className={cycle === 'annual' ? 'active' : ''} onClick={() => setCycle('annual')}>Annual · save {Math.round(ANNUAL_DISCOUNT * 100)}%</button>
+              <button type="button" className={cycle === 'annual' ? 'active' : ''} onClick={() => setCycle('annual')}>Annual · {ANNUAL_SAVING_LABEL}</button>
             </div>
           </header>
+
+          {foundingOpen && founding && (
+            <div className="billing-founding-v2">
+              <strong>Founding member offer: {founding.percentOff}% off monthly plans, for as long as you stay subscribed.</strong>
+              <span>
+                {founding.remaining} of {founding.total} spots left. Applied automatically when you upgrade on monthly billing.
+              </span>
+            </div>
+          )}
 
           <div className="billing-options-v2">
             {upgradeOptions.map((candidate) => (
@@ -189,8 +202,17 @@ function BillingSettingsV2() {
                   {candidate.highlighted && <span>Recommended</span>}
                 </div>
                 <div className="billing-option-price-v2">
-                  <strong>{money(cycle === 'annual' ? annualPerMonth(candidate.monthlyPrice) : candidate.monthlyPrice)}</strong>
-                  <span>/month{cycle === 'annual' ? ` · ${money(annualTotal(candidate.monthlyPrice))}/year` : ''}</span>
+                  {cycle === 'monthly' && foundingOpen ? (
+                    <>
+                      <strong>{money(foundingMonthlyPrice(candidate.monthlyPrice))}</strong>
+                      <span>/month · <s>{money(candidate.monthlyPrice)}</s> founding price</span>
+                    </>
+                  ) : (
+                    <>
+                      <strong>{money(cycle === 'annual' ? annualPerMonth(candidate.monthlyPrice) : candidate.monthlyPrice)}</strong>
+                      <span>/month{cycle === 'annual' ? ` · ${money(annualTotal(candidate.monthlyPrice))}/year` : ''}</span>
+                    </>
+                  )}
                 </div>
                 <div className="billing-option-features-v2">
                   {candidate.available
