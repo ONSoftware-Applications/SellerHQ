@@ -11,7 +11,7 @@ export type TillTransactionDirection = 'sale' | 'purchase'
 export type TillSession = {
   id: string
   businessId: string
-  openedBy: string
+  openedBy: string | null
   openedAt: string
   startingFloat: number
   expectedCash: number
@@ -23,7 +23,7 @@ export type TillSession = {
 export type TillSessionRow = {
   id: string
   business_id: string
-  opened_by: string
+  opened_by: string | null
   opened_at: string | null
   starting_float: number | string | null
   expected_cash: number | string | null
@@ -54,7 +54,7 @@ export type TillTransaction = {
   id: string
   businessId: string
   sessionId: string
-  cashierId: string
+  cashierId: string | null
   direction: TillTransactionDirection
   clientName: string | null
   subtotal: number
@@ -74,7 +74,7 @@ export type TillTransactionRow = {
   id: string
   business_id: string
   session_id: string
-  cashier_id: string
+  cashier_id: string | null
   direction: string | null
   client_name: string | null
   subtotal: number | string | null
