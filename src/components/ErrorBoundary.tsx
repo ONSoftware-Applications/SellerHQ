@@ -22,7 +22,8 @@ export class ErrorBoundary extends Component<Props, State> {
   }
 
   componentDidCatch(error: Error, info: React.ErrorInfo) {
-    captureError(error, `ErrorBoundary${info.componentStack ? ': ' + info.componentStack.split('\n')[1]?.trim() : ''}`)
+    // Sentry receives this via the onCaughtError hook in main.tsx; keep the local log only.
+    captureError(error, `ErrorBoundary${info.componentStack ? ': ' + info.componentStack.split('\n')[1]?.trim() : ''}`, { report: false })
     console.error('ErrorBoundary caught:', error, info.componentStack)
   }
 
