@@ -21,6 +21,12 @@ export type AuthContextType = {
   signOut: () => Promise<{
     error: Error | null
   }>
+  requestPasswordReset: (email: string) => Promise<{
+    error: Error | null
+  }>
+  updatePassword: (password: string) => Promise<{
+    error: Error | null
+  }>
 }
 
 export const AuthContext = createContext<AuthContextType | undefined>(
