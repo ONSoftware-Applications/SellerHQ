@@ -50,8 +50,9 @@ const PRICE_ALLOWLIST: Record<string, Record<string, string>> = {
 // The Stripe coupon's max_redemptions enforces the 25 limit.
 const FOUNDING_COUPON_ID = Deno.env.get('FOUNDING_COUPON_ID') ?? 'FOUNDING20'
 
-async function foundingDiscount(stripe: Stripe, billing: string) {
-  if (billing !== 'monthly') return null
+async function foundingDiscount(stripe: Stripe, billing: string, subscribedBefore: boolean) {
+  // Monthly plans only, and only for a first subscription (not a resubscribe).
+  if (billing !== 'monthly' || subscribedBefore) return null
   try {
     const coupon = await stripe.coupons.retrieve(FOUNDING_COUPON_ID)
     const max = coupon.max_redemptions ?? Infinity
@@ -124,7 +125,7 @@ Deno.serve(async (request: Request) => {
 
     const { data: existing } = await admin
       .from('subscriptions')
-      .select('status, stripe_customer_id')
+      .select('status, stripe_customer_id, stripe_subscription_id')
       .eq('user_id', user.id)
       .maybeSingle()
 
@@ -142,7 +143,11 @@ Deno.serve(async (request: Request) => {
 
     const stripe = new Stripe(stripeKey)
     const origin = canonicalAppUrl()
-    const discounts = await foundingDiscount(stripe, billing ?? '')
+    const discounts = await foundingDiscount(
+      stripe,
+      billing ?? '',
+      Boolean(existing?.stripe_subscription_id),
+    )
     const metadata = {
       user_id: user.id,
       business_id: businessId,
