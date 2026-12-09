@@ -1,8 +1,13 @@
 import { supabase } from '../lib/supabase'
 import { compressImage } from './compressImage'
 
-export const PRODUCTS_BUCKET = 'products'
+// Product photos are public (they are shown on storefronts); each business
+// can only write inside its own folder: <businessId>/<groupId>/<file>.
+export const PRODUCTS_BUCKET = 'product-photos'
+// Receipts are private. They are only ever shown through short-lived signed
+// links, created for members of the business that owns the receipt.
 export const RECEIPTS_BUCKET = 'receipts'
+const RECEIPT_LINK_SECONDS = 60 * 60
 
 export type UploadedReceipt = {
   filePath: string
@@ -32,17 +37,33 @@ export async function uploadReceipt(file: File): Promise<UploadedReceipt | null>
     return null
   }
 
-  const {
-    data: { publicUrl },
-  } = supabase.storage.from(RECEIPTS_BUCKET).getPublicUrl(path)
-
   return {
     filePath: path,
-    fileUrl: publicUrl,
+    // No permanent link is stored; signed links are created when shown.
+    fileUrl: '',
     fileName: file.name,
     fileSize: file.size,
     mimeType: prepared.type,
   }
+}
+
+// Returns a map of storage path -> signed link, valid for an hour.
+export async function signReceiptLinks(paths: string[]): Promise<Map<string, string>> {
+  const links = new Map<string, string>()
+  const unique = [...new Set(paths.filter(Boolean))]
+  if (unique.length === 0) return links
+
+  const { data, error } = await supabase.storage
+    .from(RECEIPTS_BUCKET)
+    .createSignedUrls(unique, RECEIPT_LINK_SECONDS)
+  if (error) {
+    console.error('Failed to sign receipt links:', error)
+    return links
+  }
+  for (const entry of data ?? []) {
+    if (entry.path && entry.signedUrl) links.set(entry.path, entry.signedUrl)
+  }
+  return links
 }
 
 export async function deleteReceiptFile(path: string): Promise<void> {
@@ -52,16 +73,17 @@ export async function deleteReceiptFile(path: string): Promise<void> {
 
 export async function uploadProductPhoto(
   file: File,
-  productId: string,
+  businessId: string,
+  groupId: string,
   index: number,
 ): Promise<string | null> {
   const compressed = await compressImage(file)
   const ext = compressed.type ? compressed.type.split('/').pop() || 'png' : 'png'
-  const path = `${productId}/${index}-${Date.now()}.${ext}`
+  const path = `${businessId}/${groupId}/${index}-${Date.now()}.${ext}`
 
   const { error } = await supabase.storage
     .from(PRODUCTS_BUCKET)
-    .upload(path, compressed, { upsert: true })
+    .upload(path, compressed, { upsert: false })
 
   if (error) {
     console.error('Failed to upload photo:', error)

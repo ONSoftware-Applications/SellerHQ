@@ -8,10 +8,9 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 }
 
-function jsonResponse(
-  data: Record<string, unknown>,
-  status = 200,
-): Response {
+const CANCELLABLE = new Set(['active', 'trialing', 'past_due', 'unpaid', 'incomplete'])
+
+function jsonResponse(data: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json', ...corsHeaders },
@@ -29,36 +28,67 @@ function createAdminClient() {
   })
 }
 
-async function getUserFromRequest(request: Request) {
-  const authHeader = request.headers.get('Authorization') ?? ''
-  const token = authHeader.replace(/^Bearer\s+/i, '')
-  if (!token) return { user: null }
+type Admin = ReturnType<typeof createAdminClient>
 
-  const admin = createAdminClient()
-  const { data, error } = await admin.auth.getUser(token)
-  if (error || !data.user) return { user: null }
-  return { user: data.user }
-}
-
-// Best-effort removal of every file inside a storage folder.
-async function removeFolderContents(
-  supabase: ReturnType<typeof createClient>,
-  bucket: string,
-  folder: string,
-): Promise<void> {
+// Removes every file under a folder, including nested folders.
+async function removeFolder(admin: Admin, bucket: string, folder: string) {
+  const files: string[] = []
+  const queue = [folder]
   try {
-    const { data, error } = await supabase.storage
-      .from(bucket)
-      .list(folder, { limit: 1000 })
-    if (error || !data) return
-    const paths = data
-      .filter((entry) => entry.id)
-      .map((entry) => `${folder}/${entry.name}`)
-    for (let i = 0; i < paths.length; i += 100) {
-      await supabase.storage.from(bucket).remove(paths.slice(i, i + 100))
+    while (queue.length > 0) {
+      const current = queue.shift() as string
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await admin.storage
+          .from(bucket)
+          .list(current, { limit: 1000, offset })
+        if (error || !data || data.length === 0) break
+        for (const entry of data) {
+          const path = `${current}/${entry.name}`
+          if (entry.id) files.push(path)
+          else queue.push(path)
+        }
+        if (data.length < 1000) break
+      }
+    }
+    for (let i = 0; i < files.length; i += 100) {
+      await admin.storage.from(bucket).remove(files.slice(i, i + 100))
     }
   } catch (err) {
-    console.error(`Failed to clean up storage folder ${bucket}/${folder}:`, err)
+    console.error(`Storage cleanup failed for ${bucket}/${folder}:`, err)
+  }
+}
+
+// Cancels every live subscription on every Stripe customer tied to this user:
+// the customer on record plus any customer created with the same email.
+async function cancelStripeSubscriptions(
+  admin: Admin,
+  userId: string,
+  email: string | undefined,
+) {
+  const stripeKey = Deno.env.get('STRIPE_SECRET_KEY')
+  if (!stripeKey) return
+  const stripe = new Stripe(stripeKey)
+
+  const customerIds = new Set<string>()
+  const { data: row } = await admin
+    .from('subscriptions')
+    .select('stripe_customer_id')
+    .eq('user_id', userId)
+    .maybeSingle()
+  if (row?.stripe_customer_id) customerIds.add(row.stripe_customer_id)
+  if (email) {
+    const found = await stripe.customers.list({ email, limit: 100 })
+    for (const customer of found.data) customerIds.add(customer.id)
+  }
+
+  for (const customer of customerIds) {
+    const subs = await stripe.subscriptions.list({ customer, status: 'all', limit: 100 })
+    for (const sub of subs.data) {
+      if (sub.metadata?.user_id && sub.metadata.user_id !== userId) continue
+      if (CANCELLABLE.has(sub.status)) {
+        await stripe.subscriptions.cancel(sub.id)
+      }
+    }
   }
 }
 
@@ -68,117 +98,72 @@ Deno.serve(async (request: Request) => {
   }
 
   try {
-    const { user } = await getUserFromRequest(request)
-    if (!user) {
-      return jsonResponse({ error: 'Unauthorized' }, 401)
-    }
+    const admin = createAdminClient()
+    const token = (request.headers.get('Authorization') ?? '').replace(
+      /^Bearer\s+/i,
+      '',
+    )
+    const { data: auth } = token
+      ? await admin.auth.getUser(token)
+      : { data: { user: null } }
+    const user = auth.user
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401)
     const userId = user.id
-    const supabase = createAdminClient()
 
-    // Cancel any active Stripe subscriptions so the user is not billed
-    // after their account is deleted. Best effort - billing may be absent.
-    const stripeKey = Deno.env.get('STRIPE_SECRET_KEY')
-    if (stripeKey && user.email) {
-      try {
-        const stripe = new Stripe(stripeKey)
-        const customers = await stripe.customers.list({
-          email: user.email,
-          limit: 1,
-        })
-        const customer = customers.data[0]
-        if (customer) {
-          const subscriptions = await stripe.subscriptions.list({
-            customer: customer.id,
-            status: 'all',
-            limit: 100,
-          })
-          for (const subscription of subscriptions.data) {
-            if (
-              subscription.status === 'active' ||
-              subscription.status === 'trialing' ||
-              subscription.status === 'past_due'
-            ) {
-              await stripe.subscriptions.cancel(subscription.id)
-            }
-          }
-        }
-      } catch (err) {
-        console.error('Failed to cancel Stripe subscriptions:', err)
-      }
+    // Stop billing first. If Stripe can't be reached, stop here rather than
+    // delete an account that would carry on being charged.
+    try {
+      await cancelStripeSubscriptions(admin, userId, user.email)
+    } catch (err) {
+      console.error('Failed to cancel Stripe subscriptions:', err)
+      return jsonResponse(
+        { error: 'Could not cancel your subscription. Please try again or contact support.' },
+        502,
+      )
     }
 
-    // Identify the businesses the user owns and their products so we can
-    // remove stored photos before the rows are deleted.
-    const { data: ownedBusinesses } = await supabase
+    const { data: owned } = await admin
       .from('businesses')
       .select('id')
       .eq('owner_id', userId)
-    const businessIds = (ownedBusinesses ?? []).map((business) => business.id)
+    const businessIds = (owned ?? []).map((business) => business.id as string)
 
-    let productIds: string[] = []
-    if (businessIds.length > 0) {
-      const { data: products } = await supabase
-        .from('products')
-        .select('id')
-        .in('business_id', businessIds)
-      productIds = (products ?? []).map((product) => product.id)
-    }
-
-    for (const id of productIds) {
-      await removeFolderContents(supabase, 'products', id)
-    }
     for (const id of businessIds) {
-      await removeFolderContents(supabase, 'business-assets', id)
+      await removeFolder(admin, 'product-photos', id)
+      await removeFolder(admin, 'business-assets', id)
     }
+    await removeFolder(admin, 'receipts', userId)
 
-    // Receipts are stored under the user's own folder in the receipts bucket.
-    await removeFolderContents(supabase, 'receipts', userId)
-
-    // Delete owned businesses. FKs cascade to products, expenses, members,
-    // product events, relistings, invite codes and audit logs.
+    // Owned businesses cascade to their products, sales, expenses, members,
+    // events and audit logs.
     if (businessIds.length > 0) {
-      const { error } = await supabase
-        .from('businesses')
-        .delete()
-        .eq('owner_id', userId)
+      const { error } = await admin.from('businesses').delete().eq('owner_id', userId)
       if (error) {
         console.error('Failed to delete businesses:', error)
-        return jsonResponse(
-          { error: `Failed to delete businesses: ${error.message}` },
-          500,
-        )
+        return jsonResponse({ error: 'Could not delete your businesses' }, 500)
       }
     }
 
-    // Remove memberships in businesses the user does not own.
-    const { error: memberError } = await supabase
+    const { error: memberError } = await admin
       .from('business_members')
       .delete()
       .eq('user_id', userId)
     if (memberError) {
       console.error('Failed to delete memberships:', memberError)
-      return jsonResponse(
-        { error: `Failed to delete memberships: ${memberError.message}` },
-        500,
-      )
+      return jsonResponse({ error: 'Could not remove your team memberships' }, 500)
     }
 
-    // Delete the auth user. Remaining rows (settings, subscriptions, audit
-    // logs) reference auth.users with ON DELETE CASCADE.
-    const { error: userError } = await supabase.auth.admin.deleteUser(userId)
+    // Settings and subscription rows cascade; audit entries in other people's
+    // businesses are kept with the user blanked.
+    const { error: userError } = await admin.auth.admin.deleteUser(userId)
     if (userError) {
       console.error('Failed to delete user:', userError)
-      return jsonResponse(
-        { error: `Failed to delete user: ${userError.message}` },
-        500,
-      )
+      return jsonResponse({ error: 'Could not delete your account' }, 500)
     }
 
     return jsonResponse({ deleted: true })
   } catch (err) {
     console.error('delete-account error:', err)
-    const message =
-      err instanceof Error ? err.message : 'Unknown error'
-    return jsonResponse({ error: message }, 500)
+    return jsonResponse({ error: 'Could not delete your account' }, 500)
   }
 })

@@ -8,10 +8,9 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 }
 
-function jsonResponse(
-  data: Record<string, unknown>,
-  status = 200,
-): Response {
+const ACTIVE = new Set(['active', 'trialing', 'past_due'])
+
+function jsonResponse(data: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json', ...corsHeaders },
@@ -29,19 +28,28 @@ function createAdminClient() {
   })
 }
 
-async function getUserFromRequest(request: Request) {
-  const authHeader = request.headers.get('Authorization') ?? ''
-  const token = authHeader.replace(/^Bearer\s+/i, '')
-  if (!token) return { user: null }
-
-  const admin = createAdminClient()
-  const { data, error } = await admin.auth.getUser(token)
-  if (error || !data.user) return { user: null }
-  return { user: data.user }
+// Server-side allowlist: the browser chooses a plan and billing cycle only;
+// the price is always resolved here. Env vars override the defaults.
+const PRICE_ALLOWLIST: Record<string, Record<string, string>> = {
+  growing: {
+    monthly: Deno.env.get('STRIPE_PRICE_GROWING_MONTHLY') ?? 'price_1Tycu8LZEvUFW978bKkCw0RA',
+    annual: Deno.env.get('STRIPE_PRICE_GROWING_ANNUAL') ?? 'price_1U19gtLZEvUFW978imQZ37q9',
+  },
+  pro: {
+    monthly: Deno.env.get('STRIPE_PRICE_PRO_MONTHLY') ?? 'price_1TycuoLZEvUFW978trVrtQku',
+    annual: Deno.env.get('STRIPE_PRICE_PRO_ANNUAL') ?? 'price_1U19kWLZEvUFW978guX6OxPS',
+  },
+  business: {
+    monthly: Deno.env.get('STRIPE_PRICE_BUSINESS_MONTHLY') ?? 'price_1TycvULZEvUFW9784K3Yl4X6',
+    annual: Deno.env.get('STRIPE_PRICE_BUSINESS_ANNUAL') ?? 'price_1U19lWLZEvUFW978AzxIX8Vi',
+  },
 }
 
-const VALID_PLANS = new Set(['growing', 'pro', 'business'])
-const VALID_BILLING = new Set(['monthly', 'annual'])
+function canonicalAppUrl(): string {
+  const url = Deno.env.get('APP_URL')
+  if (!url) throw new Error('APP_URL is not configured')
+  return url.replace(/\/+$/, '')
+}
 
 Deno.serve(async (request: Request) => {
   if (request.method === 'OPTIONS') {
@@ -50,62 +58,96 @@ Deno.serve(async (request: Request) => {
 
   const stripeKey = Deno.env.get('STRIPE_SECRET_KEY')
   if (!stripeKey) {
-    return jsonResponse({ error: 'STRIPE_SECRET_KEY is not configured' }, 500)
+    return jsonResponse({ error: 'Billing is not configured' }, 500)
   }
-  const stripe = new Stripe(stripeKey)
 
   try {
-    const { user } = await getUserFromRequest(request)
-    if (!user) {
-      return jsonResponse({ error: 'Unauthorized' }, 401)
+    const admin = createAdminClient()
+    const token = (request.headers.get('Authorization') ?? '').replace(
+      /^Bearer\s+/i,
+      '',
+    )
+    const { data: auth } = token
+      ? await admin.auth.getUser(token)
+      : { data: { user: null } }
+    const user = auth.user
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401)
+
+    const body = await request.json().catch(() => ({}))
+    const plan = body?.plan as string | undefined
+    const billing = body?.billing as string | undefined
+    const businessId = body?.businessId as string | undefined
+
+    const priceId = PRICE_ALLOWLIST[plan ?? '']?.[billing ?? '']
+    if (!priceId) {
+      return jsonResponse({ error: 'Invalid plan or billing cycle' }, 400)
     }
 
-    const body = await request.json()
-    const plan = body?.plan as string | undefined
-    const priceId = body?.priceId as string | undefined
-    const billing = body?.billing as string | undefined
+    if (typeof businessId !== 'string' || businessId.length === 0) {
+      return jsonResponse({ error: 'A business is required to subscribe' }, 400)
+    }
 
-    if (
-      !VALID_PLANS.has(plan ?? '') ||
-      !VALID_BILLING.has(billing ?? '') ||
-      typeof priceId !== 'string' ||
-      !priceId.startsWith('price_')
-    ) {
+    const { data: member } = await admin
+      .from('business_members')
+      .select('role')
+      .eq('business_id', businessId)
+      .eq('user_id', user.id)
+      .eq('status', 'active')
+      .maybeSingle()
+    if (!member) {
+      return jsonResponse({ error: 'You are not a member of this business' }, 403)
+    }
+    if (member.role !== 'owner' && member.role !== 'admin') {
       return jsonResponse(
-        { error: 'Invalid plan, billing cycle or price' },
-        400,
+        { error: 'Only the business owner or an admin can manage the subscription' },
+        403,
       )
     }
 
-    const origin =
-      request.headers.get('Origin') ?? Deno.env.get('APP_URL') ?? ''
+    const { data: existing } = await admin
+      .from('subscriptions')
+      .select('status, stripe_customer_id')
+      .eq('user_id', user.id)
+      .maybeSingle()
+
+    // One subscription per account: plan changes go through the billing portal.
+    if (existing && ACTIVE.has(existing.status ?? '')) {
+      return jsonResponse(
+        {
+          error:
+            'You already have an active subscription. Use Manage billing to change plan.',
+          code: 'already_subscribed',
+        },
+        409,
+      )
+    }
+
+    const stripe = new Stripe(stripeKey)
+    const origin = canonicalAppUrl()
+    const metadata = { user_id: user.id, business_id: businessId, plan, billing }
 
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
-      customer_email: user.email ?? undefined,
+      // Reuse the customer we already have, so repeat checkouts don't create
+      // duplicate Stripe customers.
+      ...(existing?.stripe_customer_id
+        ? { customer: existing.stripe_customer_id }
+        : { customer_email: user.email ?? undefined }),
       line_items: [{ price: priceId, quantity: 1 }],
       allow_promotion_codes: true,
-      success_url: `${origin}/subscriptions?success=true`,
-      cancel_url: `${origin}/subscriptions?cancelled=true`,
+      success_url: `${origin}/settings?view=billing&success=true`,
+      cancel_url: `${origin}/settings?view=billing&cancelled=true`,
       client_reference_id: user.id,
-      metadata: { user_id: user.id, plan, billing },
-      subscription_data: {
-        metadata: { user_id: user.id, plan, billing },
-      },
+      metadata,
+      subscription_data: { metadata },
     })
 
     if (!session.url) {
-      return jsonResponse(
-        { error: 'Could not create checkout session' },
-        500,
-      )
+      return jsonResponse({ error: 'Could not create checkout session' }, 500)
     }
-
     return jsonResponse({ url: session.url })
   } catch (err) {
     console.error('create-checkout error:', err)
-    const message =
-      err instanceof Error ? err.message : 'Unknown error'
-    return jsonResponse({ error: message }, 500)
+    return jsonResponse({ error: 'Could not start checkout' }, 500)
   }
 })

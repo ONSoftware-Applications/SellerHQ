@@ -10,7 +10,16 @@ import { supabase } from '../lib/supabase'
 import { useBusiness } from '../hooks/useBusiness'
 import { ReceiptContext } from '../hooks/useReceipts'
 import type { Receipt, ReceiptDraft, ReceiptRow } from '../types/receipt'
-import { deleteReceiptFile } from '../lib/storage'
+import { deleteReceiptFile, signReceiptLinks } from '../lib/storage'
+
+// Receipts are private: replace any stored URL with a fresh signed link.
+async function withSignedLinks(receipts: Receipt[]): Promise<Receipt[]> {
+  const links = await signReceiptLinks(receipts.map((receipt) => receipt.filePath))
+  return receipts.map((receipt) => ({
+    ...receipt,
+    fileUrl: links.get(receipt.filePath) ?? '',
+  }))
+}
 
 function databaseToReceipt(row: ReceiptRow): Receipt {
   return {
@@ -53,7 +62,7 @@ export function ReceiptProvider({ children }: { children: ReactNode }) {
       return
     }
 
-    setReceipts((data ?? []).map(databaseToReceipt))
+    setReceipts(await withSignedLinks((data ?? []).map(databaseToReceipt)))
     setLoading(false)
   }, [currentBusiness])
 
@@ -81,7 +90,8 @@ export function ReceiptProvider({ children }: { children: ReactNode }) {
         throw error
       }
 
-      setReceipts((current) => [databaseToReceipt(data), ...current])
+      const [signed] = await withSignedLinks([databaseToReceipt(data)])
+      setReceipts((current) => [signed, ...current])
     },
     [currentBusiness],
   )

@@ -1,6 +1,9 @@
 import Stripe from 'npm:stripe@22'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
+// Reconciles the caller's subscription row with Stripe. Writes inactive states
+// too, so a cancelled subscription can never keep granting a paid plan.
+
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers':
@@ -8,10 +11,9 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 }
 
-function jsonResponse(
-  data: Record<string, unknown>,
-  status = 200,
-): Response {
+const ACTIVE = new Set(['active', 'trialing', 'past_due'])
+
+function jsonResponse(data: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json', ...corsHeaders },
@@ -29,15 +31,17 @@ function createAdminClient() {
   })
 }
 
-async function getUserFromRequest(request: Request) {
-  const authHeader = request.headers.get('Authorization') ?? ''
-  const token = authHeader.replace(/^Bearer\s+/i, '')
-  if (!token) return { user: null }
-
-  const admin = createAdminClient()
-  const { data, error } = await admin.auth.getUser(token)
-  if (error || !data.user) return { user: null }
-  return { user: data.user }
+function periodEnd(subscription: Stripe.Subscription): string | null {
+  const item = subscription.items?.data?.[0] as
+    | (Stripe.SubscriptionItem & { current_period_end?: number })
+    | undefined
+  const seconds =
+    item?.current_period_end ??
+    (subscription as unknown as { current_period_end?: number })
+      .current_period_end
+  return typeof seconds === 'number'
+    ? new Date(seconds * 1000).toISOString()
+    : null
 }
 
 Deno.serve(async (request: Request) => {
@@ -47,90 +51,123 @@ Deno.serve(async (request: Request) => {
 
   const stripeKey = Deno.env.get('STRIPE_SECRET_KEY')
   if (!stripeKey) {
-    return jsonResponse({ error: 'STRIPE_SECRET_KEY is not configured' }, 500)
+    return jsonResponse({ error: 'Billing is not configured' }, 500)
   }
 
   try {
-    const { user } = await getUserFromRequest(request)
-    if (!user) {
-      return jsonResponse({ error: 'Unauthorized' }, 401)
-    }
-    if (!user.email) {
-      return jsonResponse({ error: 'Account has no email address' }, 400)
+    const admin = createAdminClient()
+    const token = (request.headers.get('Authorization') ?? '').replace(
+      /^Bearer\s+/i,
+      '',
+    )
+    const { data: auth } = token
+      ? await admin.auth.getUser(token)
+      : { data: { user: null } }
+    const user = auth.user
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401)
+
+    const body = await request.json().catch(() => ({}))
+    const businessId =
+      typeof body?.businessId === 'string' && body.businessId.length > 0
+        ? body.businessId
+        : null
+
+    if (businessId) {
+      const { data: member } = await admin
+        .from('business_members')
+        .select('user_id')
+        .eq('business_id', businessId)
+        .eq('user_id', user.id)
+        .eq('status', 'active')
+        .maybeSingle()
+      if (!member) {
+        return jsonResponse(
+          { error: 'You are not a member of this business' },
+          403,
+        )
+      }
     }
 
+    const { data: row } = await admin
+      .from('subscriptions')
+      .select('*')
+      .eq('user_id', user.id)
+      .maybeSingle()
+
+    // Candidate customers: the one on record first, then any with this email.
     const stripe = new Stripe(stripeKey)
-
-    const customers = await stripe.customers.list({
-      email: user.email,
-      limit: 1,
-    })
-    const customer = customers.data[0]
-
-    if (!customer) {
-      return jsonResponse({
-        plan: 'basic',
-        billing: 'monthly',
-        status: 'none',
-      })
+    const customerIds = new Set<string>()
+    if (row?.stripe_customer_id) customerIds.add(row.stripe_customer_id)
+    if (user.email) {
+      const found = await stripe.customers.list({ email: user.email, limit: 20 })
+      for (const customer of found.data) customerIds.add(customer.id)
     }
 
-    const subscriptions = await stripe.subscriptions.list({
-      customer: customer.id,
-      status: 'all',
-      limit: 1,
-    })
-    const subscription = subscriptions.data[0]
-
-    const status = subscription?.status ?? 'none'
-    const active =
-      status === 'active' || status === 'trialing' || status === 'past_due'
-
-    if (!subscription || !active) {
-      return jsonResponse({
-        plan: 'basic',
-        billing: 'monthly',
-        status,
+    let active: Stripe.Subscription | null = null
+    let latest: Stripe.Subscription | null = null
+    for (const customer of customerIds) {
+      const subs = await stripe.subscriptions.list({
+        customer,
+        status: 'all',
+        limit: 20,
       })
+      for (const sub of subs.data) {
+        // Only subscriptions this SellerHQ account created.
+        if (sub.metadata?.user_id && sub.metadata.user_id !== user.id) continue
+        if (!latest || sub.created > latest.created) latest = sub
+        if (ACTIVE.has(sub.status) && (!active || sub.created > active.created)) {
+          active = sub
+        }
+      }
     }
 
+    const subscription = active ?? latest
+    if (!subscription) {
+      if (row && ACTIVE.has(row.status ?? '')) {
+        await admin
+          .from('subscriptions')
+          .update({ status: 'canceled', updated_at: new Date().toISOString() })
+          .eq('user_id', user.id)
+      }
+      return jsonResponse({ plan: 'basic', billing: 'monthly', status: 'none' })
+    }
+
+    const isActive = ACTIVE.has(subscription.status)
     const plan = (subscription.metadata?.plan as string | undefined) ?? 'basic'
     const billing =
       (subscription.metadata?.billing as string | undefined) ?? 'monthly'
 
-    const supabase = createAdminClient()
-    const { error } = await supabase
-      .from('subscriptions')
-      .upsert(
-        {
-          user_id: user.id,
-          plan,
-          billing,
-          stripe_customer_id: customer.id,
-          stripe_subscription_id: subscription.id,
-          status,
-          current_period_end: subscription.current_period_end
-            ? new Date(subscription.current_period_end * 1000).toISOString()
-            : null,
-          cancel_at_period_end: subscription.cancel_at_period_end,
-          updated_at: new Date().toISOString(),
-        },
-        { onConflict: 'user_id' },
-      )
+    const patch: Record<string, unknown> = {
+      user_id: user.id,
+      plan,
+      billing,
+      stripe_customer_id:
+        typeof subscription.customer === 'string'
+          ? subscription.customer
+          : subscription.customer.id,
+      stripe_subscription_id: subscription.id,
+      status: subscription.status,
+      current_period_end: periodEnd(subscription),
+      cancel_at_period_end: subscription.cancel_at_period_end,
+      updated_at: new Date().toISOString(),
+    }
+    const metadataBusiness = subscription.metadata?.business_id
+    if (metadataBusiness) patch.business_id = metadataBusiness
+    else if (businessId && !row?.business_id) patch.business_id = businessId
 
+    const { error } = await admin
+      .from('subscriptions')
+      .upsert(patch, { onConflict: 'user_id' })
     if (error) {
       console.error('sync-subscription upsert failed:', error)
-      return jsonResponse(
-        { error: `subscriptions upsert failed: ${error.message}` },
-        500,
-      )
+      return jsonResponse({ error: 'Could not update subscription' }, 500)
     }
 
-    return jsonResponse({ plan, billing, status })
+    return isActive
+      ? jsonResponse({ plan, billing, status: subscription.status })
+      : jsonResponse({ plan: 'basic', billing: 'monthly', status: subscription.status })
   } catch (err) {
     console.error('sync-subscription error:', err)
-    const message =
-      err instanceof Error ? err.message : 'Unknown error'
-    return jsonResponse({ error: message }, 500)
+    return jsonResponse({ error: 'Could not check subscription' }, 500)
   }
 })

@@ -1,6 +1,10 @@
 import Stripe from 'npm:stripe@22'
 import { createClient } from 'npm:@supabase/supabase-js@2'
 
+// Stripe is the source of truth for subscriptions. Every subscription event
+// re-reads the subscription from Stripe before writing, so out-of-order or
+// duplicate deliveries always converge on Stripe's current state.
+
 function createAdminClient() {
   const url = Deno.env.get('SUPABASE_URL')
   const serviceRoleKey = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')
@@ -12,49 +16,112 @@ function createAdminClient() {
   })
 }
 
+type Admin = ReturnType<typeof createAdminClient>
+
 function asString(value: unknown): string | null {
   return typeof value === 'string' && value.length > 0 ? value : null
 }
 
-async function upsertSubscription(
-  supabase: ReturnType<typeof createAdminClient>,
-  userId: string,
-  patch: Record<string, unknown>,
-) {
+function idOf(value: unknown): string | null {
+  if (typeof value === 'string') return asString(value)
+  if (value && typeof value === 'object' && 'id' in value) {
+    return asString((value as { id: unknown }).id)
+  }
+  return null
+}
+
+// Newer Stripe API versions moved the billing period onto subscription items.
+function periodEnd(subscription: Stripe.Subscription): string | null {
+  const item = subscription.items?.data?.[0] as
+    | (Stripe.SubscriptionItem & { current_period_end?: number })
+    | undefined
+  const seconds =
+    item?.current_period_end ??
+    (subscription as unknown as { current_period_end?: number })
+      .current_period_end
+  return typeof seconds === 'number'
+    ? new Date(seconds * 1000).toISOString()
+    : null
+}
+
+// Newer Stripe API versions moved an invoice's subscription under `parent`.
+function invoiceSubscriptionId(invoice: Stripe.Invoice): string | null {
+  const parent = (invoice as unknown as {
+    parent?: { subscription_details?: { subscription?: unknown } }
+  }).parent
+  return (
+    idOf(parent?.subscription_details?.subscription) ??
+    idOf((invoice as unknown as { subscription?: unknown }).subscription)
+  )
+}
+
+async function isDuplicateEvent(supabase: Admin, eventId: string) {
+  const { data, error } = await supabase
+    .from('stripe_events')
+    .select('id')
+    .eq('id', eventId)
+    .maybeSingle()
+  if (error) throw new Error(`stripe_events select failed: ${error.message}`)
+  return data !== null
+}
+
+async function recordEvent(supabase: Admin, eventId: string, type: string) {
   const { error } = await supabase
-    .from('subscriptions')
-    .upsert(
-      { user_id: userId, ...patch, updated_at: new Date().toISOString() },
-      { onConflict: 'user_id' },
-    )
-  if (error) {
-    console.error('Failed to upsert subscription:', error)
-    throw new Error(`subscriptions upsert failed: ${error.message}`)
+    .from('stripe_events')
+    .insert({ id: eventId, type })
+  // A concurrent delivery may have recorded it first; that is fine.
+  if (error && error.code !== '23505') {
+    throw new Error(`stripe_events insert failed: ${error.message}`)
   }
 }
 
-async function handleSubscription(
-  supabase: ReturnType<typeof createAdminClient>,
+async function writeSubscription(
+  supabase: Admin,
   subscription: Stripe.Subscription,
 ) {
   const userId = asString(subscription.metadata?.user_id)
-  const plan = asString(subscription.metadata?.plan)
-  if (!userId || !plan) return
+  if (!userId) {
+    console.warn('Subscription has no user_id metadata:', subscription.id)
+    return
+  }
 
-  const customerId = asString(subscription.customer) ?? undefined
-  const billing = asString(subscription.metadata?.billing) ?? 'monthly'
-
-  await upsertSubscription(supabase, userId, {
-    plan,
-    billing,
+  const patch: Record<string, unknown> = {
+    user_id: userId,
     stripe_subscription_id: subscription.id,
-    stripe_customer_id: customerId,
+    stripe_customer_id: idOf(subscription.customer),
     status: subscription.status,
-    current_period_end: subscription.current_period_end
-      ? new Date(subscription.current_period_end * 1000).toISOString()
-      : null,
+    current_period_end: periodEnd(subscription),
     cancel_at_period_end: subscription.cancel_at_period_end,
-  })
+    updated_at: new Date().toISOString(),
+  }
+  const plan = asString(subscription.metadata?.plan)
+  if (plan) patch.plan = plan
+  const billing = asString(subscription.metadata?.billing)
+  if (billing) patch.billing = billing
+  const businessId = asString(subscription.metadata?.business_id)
+  if (businessId) patch.business_id = businessId
+
+  // Never let an older subscription overwrite a newer active one.
+  const { data: existing } = await supabase
+    .from('subscriptions')
+    .select('stripe_subscription_id, status')
+    .eq('user_id', userId)
+    .maybeSingle()
+  const activeStatuses = ['active', 'trialing', 'past_due']
+  if (
+    existing &&
+    existing.stripe_subscription_id &&
+    existing.stripe_subscription_id !== subscription.id &&
+    activeStatuses.includes(existing.status ?? '') &&
+    !activeStatuses.includes(subscription.status)
+  ) {
+    return
+  }
+
+  const { error } = await supabase
+    .from('subscriptions')
+    .upsert(patch, { onConflict: 'user_id' })
+  if (error) throw new Error(`subscriptions upsert failed: ${error.message}`)
 }
 
 Deno.serve(async (request: Request) => {
@@ -74,7 +141,11 @@ Deno.serve(async (request: Request) => {
 
   let event: Stripe.Event
   try {
-    event = stripe.webhooks.constructEvent(rawBody, signature, webhookSecret)
+    event = await stripe.webhooks.constructEventAsync(
+      rawBody,
+      signature,
+      webhookSecret,
+    )
   } catch (err) {
     console.error('Webhook signature verification failed:', err)
     return new Response('Invalid signature', { status: 400 })
@@ -83,79 +154,45 @@ Deno.serve(async (request: Request) => {
   const supabase = createAdminClient()
 
   try {
+    if (await isDuplicateEvent(supabase, event.id)) {
+      return Response.json({ received: true, duplicate: true })
+    }
+
+    let subscriptionId: string | null = null
     switch (event.type) {
-    case 'checkout.session.completed': {
-      const session = event.data.object as Stripe.Checkout.Session
-      const userId = asString(session.metadata?.user_id)
-      const plan = asString(session.metadata?.plan)
-      const billing = asString(session.metadata?.billing) ?? 'monthly'
-      const subscriptionId = asString(session.subscription)
-      const customerId = asString(session.customer)
-
-      if (userId && plan && subscriptionId) {
-        await upsertSubscription(supabase, userId, {
-          plan,
-          billing,
-          stripe_subscription_id: subscriptionId,
-          stripe_customer_id: customerId,
-          status: 'active',
-        })
-      }
-      break
+      case 'checkout.session.completed':
+        subscriptionId = idOf(
+          (event.data.object as Stripe.Checkout.Session).subscription,
+        )
+        break
+      case 'customer.subscription.created':
+      case 'customer.subscription.updated':
+      case 'customer.subscription.deleted':
+        subscriptionId = (event.data.object as Stripe.Subscription).id
+        break
+      case 'invoice.payment_failed':
+      case 'invoice.paid':
+        subscriptionId = invoiceSubscriptionId(
+          event.data.object as Stripe.Invoice,
+        )
+        break
+      default:
+        break
     }
 
-    case 'customer.subscription.updated': {
-      const subscription = event.data.object as Stripe.Subscription
-      await handleSubscription(supabase, subscription)
-      break
+    if (subscriptionId) {
+      const subscription = await stripe.subscriptions.retrieve(subscriptionId)
+      await writeSubscription(supabase, subscription)
     }
 
-    case 'customer.subscription.deleted': {
-      const subscription = event.data.object as Stripe.Subscription
-      const userId = asString(subscription.metadata?.user_id)
-      if (userId) {
-        await upsertSubscription(supabase, userId, {
-          status: 'canceled',
-          cancel_at_period_end: false,
-          stripe_subscription_id: subscription.id,
-        })
-      }
-      break
-    }
-
-    case 'invoice.payment_failed': {
-      const invoice = event.data.object as Stripe.Invoice
-      const subscriptionId = asString(invoice.subscription)
-      if (subscriptionId) {
-        const { error } = await supabase
-          .from('subscriptions')
-          .update({
-            status: 'past_due',
-            updated_at: new Date().toISOString(),
-          })
-          .eq('stripe_subscription_id', subscriptionId)
-        if (error) {
-          console.error('Failed to mark subscription past_due:', error)
-        }
-      }
-      break
-    }
-
-    default:
-      break
-    }
+    await recordEvent(supabase, event.id, event.type)
   } catch (err) {
-    console.error('Webhook handling error:', err)
-    const message =
-      err instanceof Error ? err.message : 'Unknown webhook error'
-    return new Response(JSON.stringify({ error: message }), {
+    console.error('Webhook handling error:', event.type, event.id, err)
+    return new Response(JSON.stringify({ error: 'Webhook handling failed' }), {
       status: 500,
       headers: { 'Content-Type': 'application/json' },
     })
   }
 
-  return new Response(JSON.stringify({ received: true }), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-  })
+  return Response.json({ received: true })
 })

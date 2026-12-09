@@ -33,8 +33,58 @@ function vicariousEndpoint() {
   return Deno.env.get('VICARIOUS_PRODUCTS_ENDPOINT') || 'https://vicariousclothing.co.uk/api/integrations/sellerhq/products'
 }
 
-function targetBusinessId() {
-  return Deno.env.get('VICARIOUS_BUSINESS_ID') || ''
+// The integration belongs to one SellerHQ business only: the Vicarious
+// Clothing business owned by the account below. Every action is confined to
+// it, and nothing runs if it can't be resolved.
+const DEFAULT_OWNER_EMAIL = 'henrymarlowellis@icloud.com'
+
+let cachedBusinessId: string | null = null
+
+async function allowedBusinessId(
+  admin: ReturnType<typeof createAdminClient>,
+): Promise<string> {
+  if (cachedBusinessId) return cachedBusinessId
+
+  const ownerEmail = (
+    Deno.env.get('VICARIOUS_OWNER_EMAIL') || DEFAULT_OWNER_EMAIL
+  ).toLowerCase()
+  const configured = Deno.env.get('VICARIOUS_BUSINESS_ID') || ''
+
+  let query = admin.from('businesses').select('id, owner_id')
+  if (configured) query = query.eq('id', configured)
+  const { data: businesses, error } = await query
+  if (error) throw error
+
+  const matches: string[] = []
+  for (const business of businesses ?? []) {
+    const { data: owner } = await admin.auth.admin.getUserById(
+      String(business.owner_id),
+    )
+    if (owner?.user?.email?.toLowerCase() === ownerEmail) {
+      matches.push(String(business.id))
+    }
+  }
+
+  if (matches.length !== 1) {
+    throw new IntegrationConfigError(
+      matches.length === 0
+        ? 'Vicarious business not found for the configured owner'
+        : 'Vicarious owner has several businesses; set VICARIOUS_BUSINESS_ID',
+    )
+  }
+  cachedBusinessId = matches[0]
+  return cachedBusinessId
+}
+
+class IntegrationConfigError extends Error {}
+
+function timingSafeEqual(a: string, b: string) {
+  const left = new TextEncoder().encode(a)
+  const right = new TextEncoder().encode(b)
+  if (left.length !== right.length) return false
+  let diff = 0
+  for (let i = 0; i < left.length; i += 1) diff |= left[i] ^ right[i]
+  return diff === 0
 }
 
 function clean(value: unknown) {
@@ -239,7 +289,7 @@ function databaseToSellerHqProduct(row: Record<string, unknown>) {
 async function getUserFromRequest(request: Request, admin: ReturnType<typeof createAdminClient>) {
   const authHeader = request.headers.get('Authorization') ?? ''
   const token = authHeader.replace(/^Bearer\s+/i, '')
-  if (!token || token === integrationKey()) return null
+  if (!token || timingSafeEqual(token, integrationKey())) return null
 
   const { data, error } = await admin.auth.getUser(token)
   if (error || !data.user) return null
@@ -253,7 +303,7 @@ function hasSharedKey(request: Request) {
     request.headers.get('x-vicarious-api-key') ||
     request.headers.get('x-sellerhq-api-key') ||
     ''
-  return supplied === expected
+  return timingSafeEqual(supplied, expected)
 }
 
 async function requireBusinessAccess(
@@ -290,15 +340,13 @@ async function logProductEvent(
 }
 
 async function findProductByCode(admin: ReturnType<typeof createAdminClient>, prdCode: string) {
-  const businessId = targetBusinessId()
-  let query = admin
+  const businessId = await allowedBusinessId(admin)
+  const { data, error } = await admin
     .from('products')
     .select('*')
     .eq('product_reference', prdCode)
-
-  if (businessId) query = query.eq('business_id', businessId)
-
-  const { data, error } = await query.maybeSingle()
+    .eq('business_id', businessId)
+    .maybeSingle()
   if (error) throw error
   return data as Record<string, unknown> | null
 }
@@ -362,6 +410,10 @@ async function handlePublishProduct(
 
   if (error) throw error
   if (!product) return jsonResponse({ error: 'Product not found' }, 404)
+
+  if (String(product.business_id) !== await allowedBusinessId(admin)) {
+    return jsonResponse({ error: 'This product is not in the Vicarious Clothing business' }, 403)
+  }
 
   const canAccess = await requireBusinessAccess(admin, user.id, String(product.business_id))
   if (!canAccess) return jsonResponse({ error: 'Forbidden' }, 403)
@@ -498,25 +550,23 @@ async function handleRecordSale(body: Record<string, unknown>, admin: ReturnType
     if (!sku) continue
 
     let product: Record<string, unknown> | null = null
-    const configuredBusinessId = targetBusinessId()
-    let byVicariousSku = admin
+    const configuredBusinessId = await allowedBusinessId(admin)
+    const firstLookup = await admin
       .from('products')
       .select('*')
       .eq('custom_fields->>vicariousSku', sku)
-    if (configuredBusinessId) {
-      byVicariousSku = byVicariousSku.eq('business_id', configuredBusinessId)
-    }
-
-    const firstLookup = await byVicariousSku.maybeSingle()
+      .eq('business_id', configuredBusinessId)
+      .maybeSingle()
     if (firstLookup.error) throw firstLookup.error
     product = firstLookup.data as Record<string, unknown> | null
 
     if (!product) {
-      let bySku = admin.from('products').select('*').eq('sku', sku)
-      if (configuredBusinessId) {
-        bySku = bySku.eq('business_id', configuredBusinessId)
-      }
-      const secondLookup = await bySku.maybeSingle()
+      const secondLookup = await admin
+        .from('products')
+        .select('*')
+        .eq('sku', sku)
+        .eq('business_id', configuredBusinessId)
+        .maybeSingle()
       if (secondLookup.error) throw secondLookup.error
       product = secondLookup.data as Record<string, unknown> | null
     }
@@ -531,8 +581,9 @@ async function handleRecordSale(body: Record<string, unknown>, admin: ReturnType
       ?? toNumber(item.total)
     const price =
       explicitLineTotal
-      ?? toNumber(item.price)
-      ?? toNumber(order.total)
+      ?? (toNumber(item.price) === null ? null : (toNumber(item.price) as number) * quantity)
+      // The order total is only a safe stand-in when the order has one line.
+      ?? (items.length === 1 ? toNumber(order.total) : null)
       ?? 0
     const orderId = clean(order.id)
     const externalReference = `${orderId || 'order'}:${sku}`
@@ -737,7 +788,9 @@ Deno.serve(async (request: Request) => {
     }
   } catch (error) {
     console.error('vicarious-link error:', error)
-    const message = error instanceof Error ? error.message : 'Unknown error'
-    return jsonResponse({ error: message }, 500)
+    if (error instanceof IntegrationConfigError) {
+      return jsonResponse({ error: 'Vicarious integration is not configured' }, 503)
+    }
+    return jsonResponse({ error: 'Vicarious sync failed' }, 500)
   }
 })

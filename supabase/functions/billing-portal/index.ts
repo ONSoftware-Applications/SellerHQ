@@ -8,10 +8,7 @@ const corsHeaders = {
   'Access-Control-Allow-Methods': 'POST, GET, OPTIONS',
 }
 
-function jsonResponse(
-  data: Record<string, unknown>,
-  status = 200,
-): Response {
+function jsonResponse(data: Record<string, unknown>, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
     headers: { 'Content-Type': 'application/json', ...corsHeaders },
@@ -29,15 +26,10 @@ function createAdminClient() {
   })
 }
 
-async function getUserFromRequest(request: Request) {
-  const authHeader = request.headers.get('Authorization') ?? ''
-  const token = authHeader.replace(/^Bearer\s+/i, '')
-  if (!token) return { user: null }
-
-  const admin = createAdminClient()
-  const { data, error } = await admin.auth.getUser(token)
-  if (error || !data.user) return { user: null }
-  return { user: data.user }
+function canonicalAppUrl(): string {
+  const url = Deno.env.get('APP_URL')
+  if (!url) throw new Error('APP_URL is not configured')
+  return url.replace(/\/+$/, '')
 }
 
 Deno.serve(async (request: Request) => {
@@ -47,41 +39,70 @@ Deno.serve(async (request: Request) => {
 
   const stripeKey = Deno.env.get('STRIPE_SECRET_KEY')
   if (!stripeKey) {
-    return jsonResponse({ error: 'STRIPE_SECRET_KEY is not configured' }, 500)
+    return jsonResponse({ error: 'Billing is not configured' }, 500)
   }
 
   try {
-    const { user } = await getUserFromRequest(request)
-    if (!user) {
-      return jsonResponse({ error: 'Unauthorized' }, 401)
+    const admin = createAdminClient()
+    const token = (request.headers.get('Authorization') ?? '').replace(
+      /^Bearer\s+/i,
+      '',
+    )
+    const { data: auth } = token
+      ? await admin.auth.getUser(token)
+      : { data: { user: null } }
+    const user = auth.user
+    if (!user) return jsonResponse({ error: 'Unauthorized' }, 401)
+
+    const body = await request.json().catch(() => ({}))
+    const businessId =
+      typeof body?.businessId === 'string' && body.businessId.length > 0
+        ? body.businessId
+        : null
+
+    let customerId: string | null = null
+
+    // A business's subscription can be managed by its owner or an admin.
+    if (businessId) {
+      const { data: member } = await admin
+        .from('business_members')
+        .select('role')
+        .eq('business_id', businessId)
+        .eq('user_id', user.id)
+        .eq('status', 'active')
+        .maybeSingle()
+      if (member && (member.role === 'owner' || member.role === 'admin')) {
+        const { data } = await admin
+          .from('subscriptions')
+          .select('stripe_customer_id')
+          .eq('business_id', businessId)
+          .maybeSingle()
+        customerId = data?.stripe_customer_id ?? null
+      }
     }
 
-    const supabase = createAdminClient()
-    const { data: subscription } = await supabase
-      .from('subscriptions')
-      .select('*')
-      .eq('user_id', user.id)
-      .maybeSingle()
-
-    if (!subscription?.stripe_customer_id) {
-      return jsonResponse(
-        { error: 'No billing customer found for this account' },
-        400,
-      )
+    if (!customerId) {
+      const { data } = await admin
+        .from('subscriptions')
+        .select('stripe_customer_id')
+        .eq('user_id', user.id)
+        .maybeSingle()
+      customerId = data?.stripe_customer_id ?? null
     }
 
-    const origin =
-      request.headers.get('Origin') ?? Deno.env.get('APP_URL') ?? ''
+    if (!customerId) {
+      return jsonResponse({ error: 'No billing customer found for this account' }, 400)
+    }
 
     const stripe = new Stripe(stripeKey)
     const session = await stripe.billingPortal.sessions.create({
-      customer: subscription.stripe_customer_id,
-      return_url: `${origin}/subscriptions`,
+      customer: customerId,
+      return_url: `${canonicalAppUrl()}/settings?view=billing`,
     })
 
     return jsonResponse({ url: session.url })
   } catch (err) {
     console.error('billing-portal error:', err)
-    return jsonResponse({ error: 'Internal error' }, 500)
+    return jsonResponse({ error: 'Could not open billing portal' }, 500)
   }
 })

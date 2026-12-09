@@ -347,10 +347,13 @@ export function ProductEditorModal({
     if (files.length === 0) return
 
     const uploadedUrls: string[] = []
+    const groupId = uuid()
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i]
-      const photoUrl = await uploadProductPhoto(file, uuid(), i)
+      const photoUrl = currentBusiness
+        ? await uploadProductPhoto(file, currentBusiness.id, groupId, i)
+        : null
 
       if (photoUrl) {
         uploadedUrls.push(photoUrl)
