@@ -1,0 +1,59 @@
+name: Uptime
+
+# Checks the live sites and the database every 15 minutes. A failed run
+# means something is down; GitHub emails the repository owner on failure.
+on:
+  schedule:
+    - cron: '*/15 * * * *'
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - .github/workflows/uptime.yml
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check sites and database
+        env:
+          # Publishable key: public by design (it ships in the app's bundle).
+          SUPABASE_URL: https://wpizdyoswiotllrsxqkt.supabase.co
+          SUPABASE_PUBLISHABLE_KEY: sb_publishable_nIlk0xPFu8dYw1-qxb6SGg_TNUG_m2T
+        run: |
+          set -u
+          failed=0
+
+          # Vercel's bot protection may answer automated checks with a
+          # challenge (403/429 plus x-vercel-mitigated). That still proves
+          # Vercel is serving the site, so it counts as up. Errors (5xx),
+          # timeouts and connection failures count as down.
+          check_site() {
+            name="$1"; url="$2"
+            headers=$(curl -sS -o /dev/null -D - --max-time 20 -A "ONSoftware-Uptime/1.0" "$url" 2>&1) || {
+              echo "::error::$name unreachable ($url)"; failed=1; return; }
+            code=$(printf '%s' "$headers" | awk 'toupper($1) ~ /^HTTP/ {c=$2} END {print c}')
+            if [ "$code" -ge 200 ] && [ "$code" -lt 400 ]; then
+              echo "$name: up ($code)"
+            elif printf '%s' "$headers" | grep -qi '^x-vercel-mitigated: challenge'; then
+              echo "$name: up (served behind Vercel bot challenge, $code)"
+            else
+              echo "::error::$name returned HTTP $code ($url)"; failed=1
+            fi
+          }
+
+          check_site "SellerHQ" "https://sellerhq.onsoftware.uk/login"
+          check_site "onsoftware.uk" "https://www.onsoftware.uk/"
+
+          code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 \
+            -H "apikey: $SUPABASE_PUBLISHABLE_KEY" "$SUPABASE_URL/auth/v1/health") || code=000
+          if [ "$code" = "200" ]; then
+            echo "Supabase auth: up"
+          else
+            echo "::error::Supabase auth health returned $code"; failed=1
+          fi
+
+          exit $failed
