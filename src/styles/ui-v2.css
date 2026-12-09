@@ -1504,6 +1504,32 @@ textarea:focus-visible {
   font-size: 11px;
 }
 
+.auth-v2-forgot {
+  margin-top: -4px;
+  display: flex;
+  justify-content: flex-end;
+  font-size: 11px;
+}
+
+.auth-v2-forgot a {
+  color: var(--shq-ink-muted);
+  font-weight: 560;
+}
+
+.auth-v2-forgot a:hover {
+  color: var(--shq-ink);
+}
+
+.auth-v2-success {
+  padding: 10px 11px;
+  border: 1px solid var(--shq-border);
+  border-radius: 8px;
+  background: var(--shq-surface-muted, rgba(37, 99, 235, .06));
+  color: var(--shq-ink);
+  font-size: 11px;
+  line-height: 1.5;
+}
+
 .auth-v2-legal {
   margin-top: 25px;
   padding-top: 16px;

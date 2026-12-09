@@ -65,6 +65,12 @@ function Login() {
           />
         </label>
 
+        <div className="auth-v2-forgot">
+          <Link to="/forgot-password" state={{ email: email.trim() }}>
+            Forgot password?
+          </Link>
+        </div>
+
         {error && <div className="auth-v2-error">{error}</div>}
 
         <button

@@ -91,6 +91,22 @@ export function AuthProvider({
     return { error }
   }
 
+  // Sends the reset email. The link returns to /reset-password, where the
+  // recovery session from the link lets the user set a new password.
+  async function requestPasswordReset(email: string) {
+    const { error } = await supabase.auth.resetPasswordForEmail(email, {
+      redirectTo: `${window.location.origin}/reset-password`,
+    })
+
+    return { error }
+  }
+
+  async function updatePassword(password: string) {
+    const { error } = await supabase.auth.updateUser({ password })
+
+    return { error }
+  }
+
   return (
     <AuthContext.Provider
       value={{
@@ -100,6 +116,8 @@ export function AuthProvider({
         signUp,
         signIn,
         signOut,
+        requestPasswordReset,
+        updatePassword,
       }}
     >
       {children}
