@@ -447,8 +447,9 @@ export function ProductProvider({
       throw error
     }
 
+    const created = databaseToProduct(data)
     setProducts((current) => [
-      databaseToProduct(data),
+      created,
       ...current,
     ])
 
@@ -472,6 +473,8 @@ export function ProductProvider({
         })
       }
     }
+
+    return created
   }, [currentBusiness, logEvent, plan, productLimit, products])
 
   const updateProduct = useCallback(
