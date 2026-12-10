@@ -3,7 +3,7 @@ import { useSearchParams } from 'react-router-dom'
 
 import {
   PLANS,
-  ANNUAL_DISCOUNT,
+  ANNUAL_SAVING_LABEL,
   annualTotal,
   annualPerMonth,
   type BillingCycle,
@@ -189,7 +189,7 @@ function Subscriptions() {
                 color: 'var(--shq-success)',
               }}
             >
-              Save {Math.round(ANNUAL_DISCOUNT * 100)}%
+              {ANNUAL_SAVING_LABEL}
             </span>
           </button>
         </div>
@@ -229,7 +229,7 @@ function Subscriptions() {
         }}
       >
         Payments are handled securely by Stripe. Annual plans are billed once
-        a year at a 5% discount. You can switch, upgrade or cancel at any time
+        a year with 1 month free. You can switch, upgrade or cancel at any time
         from the Stripe billing portal.
       </div>
     </div>
@@ -335,8 +335,7 @@ function PlanCard({
               </span>
             </div>
             <div style={{ fontSize: 12, color: 'var(--shq-ink-muted)', marginTop: 4 }}>
-              Billed {money(annualTotal(plan.monthlyPrice))}/year · save{' '}
-              {Math.round(ANNUAL_DISCOUNT * 100)}%
+              Billed {money(annualTotal(plan.monthlyPrice))}/year · {ANNUAL_SAVING_LABEL}
             </div>
           </div>
         )}

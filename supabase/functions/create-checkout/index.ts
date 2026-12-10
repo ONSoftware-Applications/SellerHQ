@@ -29,20 +29,39 @@ function createAdminClient() {
 }
 
 // Server-side allowlist: the browser chooses a plan and billing cycle only;
-// the price is always resolved here. Env vars override the defaults.
+// the price is always resolved here. Must match src/lib/plans.ts.
+// Annual prices charge 11 months for 12 (one month free).
 const PRICE_ALLOWLIST: Record<string, Record<string, string>> = {
   growing: {
-    monthly: Deno.env.get('STRIPE_PRICE_GROWING_MONTHLY') ?? 'price_1Tycu8LZEvUFW978bKkCw0RA',
-    annual: Deno.env.get('STRIPE_PRICE_GROWING_ANNUAL') ?? 'price_1U19gtLZEvUFW978imQZ37q9',
+    monthly: 'price_1Tycu8LZEvUFW978bKkCw0RA',
+    annual: 'price_1Ukg0kLZEvUFW978PCq504Vd',
   },
   pro: {
-    monthly: Deno.env.get('STRIPE_PRICE_PRO_MONTHLY') ?? 'price_1TycuoLZEvUFW978trVrtQku',
-    annual: Deno.env.get('STRIPE_PRICE_PRO_ANNUAL') ?? 'price_1U19kWLZEvUFW978guX6OxPS',
+    monthly: 'price_1TycuoLZEvUFW978trVrtQku',
+    annual: 'price_1Ukg0kLZEvUFW9784ormOLQ9',
   },
   business: {
-    monthly: Deno.env.get('STRIPE_PRICE_BUSINESS_MONTHLY') ?? 'price_1TycvULZEvUFW9784K3Yl4X6',
-    annual: Deno.env.get('STRIPE_PRICE_BUSINESS_ANNUAL') ?? 'price_1U19lWLZEvUFW978AzxIX8Vi',
+    monthly: 'price_1TycvULZEvUFW9784K3Yl4X6',
+    annual: 'price_1Ukg0lLZEvUFW978fcrRxogJ',
   },
+}
+
+// Founding member offer: 20% off monthly plans for the first 25 members.
+// The Stripe coupon's max_redemptions enforces the 25 limit.
+const FOUNDING_COUPON_ID = Deno.env.get('FOUNDING_COUPON_ID') ?? 'FOUNDING20'
+
+async function foundingDiscount(stripe: Stripe, billing: string, subscribedBefore: boolean) {
+  // Monthly plans only, and only for a first subscription (not a resubscribe).
+  if (billing !== 'monthly' || subscribedBefore) return null
+  try {
+    const coupon = await stripe.coupons.retrieve(FOUNDING_COUPON_ID)
+    const max = coupon.max_redemptions ?? Infinity
+    if (!coupon.valid || coupon.times_redeemed >= max) return null
+    return [{ coupon: coupon.id }]
+  } catch (err) {
+    console.error('founding coupon lookup failed:', err)
+    return null
+  }
 }
 
 function canonicalAppUrl(): string {
@@ -106,7 +125,7 @@ Deno.serve(async (request: Request) => {
 
     const { data: existing } = await admin
       .from('subscriptions')
-      .select('status, stripe_customer_id')
+      .select('status, stripe_customer_id, stripe_subscription_id')
       .eq('user_id', user.id)
       .maybeSingle()
 
@@ -124,7 +143,18 @@ Deno.serve(async (request: Request) => {
 
     const stripe = new Stripe(stripeKey)
     const origin = canonicalAppUrl()
-    const metadata = { user_id: user.id, business_id: businessId, plan, billing }
+    const discounts = await foundingDiscount(
+      stripe,
+      billing ?? '',
+      Boolean(existing?.stripe_subscription_id),
+    )
+    const metadata = {
+      user_id: user.id,
+      business_id: businessId,
+      plan,
+      billing,
+      ...(discounts ? { founding_member: 'true' } : {}),
+    }
 
     const session = await stripe.checkout.sessions.create({
       mode: 'subscription',
@@ -134,7 +164,8 @@ Deno.serve(async (request: Request) => {
         ? { customer: existing.stripe_customer_id }
         : { customer_email: user.email ?? undefined }),
       line_items: [{ price: priceId, quantity: 1 }],
-      allow_promotion_codes: true,
+      // Stripe allows either an applied discount or a promo-code box, not both.
+      ...(discounts ? { discounts } : { allow_promotion_codes: true }),
       success_url: `${origin}/settings?view=billing&success=true`,
       cancel_url: `${origin}/settings?view=billing&cancelled=true`,
       client_reference_id: user.id,

@@ -4,11 +4,16 @@ import { useNavigate } from 'react-router-dom'
 
 const MARKETPLACES = ['eBay', 'Vinted', 'Etsy', 'Depop'] as const
 
+// Typical UK seller fees as a share of the sale (checked December 2026). Users can override.
+// eBay: business seller, clothing 11.9% + 0.35% regulatory fee (private sellers pay 0%).
+// Vinted: no seller fee; buyers pay Buyer Protection.
+// Etsy: 6.5% transaction + 4% processing + 0.48% regulatory (plus fixed 20p and listing fee).
+// Depop: no selling fee in the UK; 2.9% payment processing (plus 30p).
 const DEFAULT_FEES: Record<string, number> = {
   eBay: 0.13,
-  Vinted: 0.05,
-  Etsy: 0.065,
-  Depop: 0.1,
+  Vinted: 0,
+  Etsy: 0.11,
+  Depop: 0.03,
 }
 
 function Pricing() {
