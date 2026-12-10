@@ -40,6 +40,15 @@ import type {
   InventoryImportPreview,
 } from '../lib/csv'
 
+const IMPORT_SALE_STATUSES = new Map<
+  ProductStatus,
+  'Sold' | 'Awaiting Shipping' | 'In Shipping'
+>([
+  ['Sold', 'Sold'],
+  ['Awaiting Shipping', 'Awaiting Shipping'],
+  ['In Shipping', 'In Shipping'],
+])
+
 type SortKey =
   | 'createdAt'
   | 'code'
@@ -115,7 +124,7 @@ function Inventory() {
   const { settings } = useSettings()
   const { plan, productLimit, canUse } = useSubscription()
   const { statuses: customStatuses } = useCustomStatuses()
-  const { sales } = useSales()
+  const { sales, recordSale } = useSales()
   const customStatusesEnabled = canUse('customStatuses')
 
   const shippingFlowEnabled = settings.features.shippingFlowEnabled
@@ -610,6 +619,103 @@ function Inventory() {
     }
   }
 
+  // Sold or shipping rows can't be inserted with a sale status directly (the
+  // database requires sales to go through the sales ledger). Add the product as
+  // in stock, then record the sale, so it also appears in Sales and reports.
+  async function importProductRow(draft: ProductDraft) {
+    const saleStatus = IMPORT_SALE_STATUSES.get(draft.status)
+    if (!saleStatus || draft.salePrice === null) {
+      await addProduct(
+        saleStatus
+          ? { ...draft, status: 'Unlisted' }
+          : draft,
+      )
+      return
+    }
+
+    const quantity = Math.max(1, draft.quantity)
+    const breakdown = draft.shippingCost + draft.platformFees + draft.otherFees
+    const created = await addProduct({
+      ...draft,
+      status: 'Unlisted',
+      quantity,
+      salePrice: null,
+      saleDate: null,
+      shippingDate: null,
+      saleMarketplace: null,
+      fees: 0,
+      profit: 0,
+      shippingCost: 0,
+      platformFees: 0,
+      otherFees: 0,
+    })
+
+    await recordSale({
+      product: created,
+      quantity,
+      salePrice: draft.salePrice,
+      saleDate: draft.saleDate ?? todayIsoDate(),
+      saleMarketplace: draft.saleMarketplace,
+      shippingCost: draft.shippingCost,
+      // Older exports only have a single Fees column: treat it as platform fees.
+      platformFees: breakdown > 0 ? draft.platformFees : draft.fees,
+      otherFees: draft.otherFees,
+      status: saleStatus,
+      source: 'import',
+    })
+  }
+
+  async function importExistingRow(
+    draft: ProductDraft,
+    existing: { id: string; businessId: string },
+  ) {
+    const current = products.find((product) => product.id === existing.id)
+    const saleStatus = IMPORT_SALE_STATUSES.get(draft.status)
+
+    if (!saleStatus || !current) {
+      await updateProduct({ ...draft, businessId: existing.businessId })
+      return
+    }
+
+    // Already sold in SellerHQ: the sale is on record, so leave it as it is.
+    if (IMPORT_SALE_STATUSES.has(current.status)) {
+      return
+    }
+
+    // In stock here but sold in the file: update the details, then record the sale.
+    const quantity = Math.max(1, current.quantity)
+    await updateProduct({
+      ...draft,
+      businessId: existing.businessId,
+      status: current.status,
+      quantity,
+      salePrice: null,
+      saleDate: null,
+      shippingDate: null,
+      saleMarketplace: null,
+      fees: 0,
+      profit: 0,
+      shippingCost: 0,
+      platformFees: 0,
+      otherFees: 0,
+    })
+
+    if (draft.salePrice === null) return
+    const breakdown = draft.shippingCost + draft.platformFees + draft.otherFees
+    await recordSale({
+      product: { ...current, quantity },
+      quantity: 1,
+      salePrice: draft.salePrice,
+      saleDate: draft.saleDate ?? todayIsoDate(),
+      saleMarketplace: draft.saleMarketplace,
+      shippingCost: draft.shippingCost,
+      platformFees: breakdown > 0 ? draft.platformFees : draft.fees,
+      otherFees: draft.otherFees,
+      status: saleStatus,
+      source: 'import',
+    })
+  }
+
   async function handleCommitImport() {
     if (!importPreview || importingInventory) {
       return
@@ -617,6 +723,8 @@ function Inventory() {
 
     setImportingInventory(true)
     setActionError('')
+
+    let failedRow: number | null = null
 
     try {
       const newRows = importPreview.rows.filter(
@@ -634,16 +742,16 @@ function Inventory() {
 
       for (const row of importPreview.rows) {
         if (row.existingProduct) {
-          await updateProduct({
-            ...row.draft,
-            businessId: row.existingProduct.businessId,
-          })
+          failedRow = row.rowNumber
+          await importExistingRow(row.draft, row.existingProduct)
         }
       }
 
       for (const row of toImport) {
-        await addProduct(row.draft)
+        failedRow = row.rowNumber
+        await importProductRow(row.draft)
       }
+      failedRow = null
 
       if (skipped > 0) {
         setActionError(
@@ -655,8 +763,14 @@ function Inventory() {
       clearSelection()
     } catch (error) {
       console.error(error)
+      const detail =
+        error && typeof error === 'object' && 'message' in error
+          ? String((error as { message: unknown }).message)
+          : ''
       setActionError(
-        'One or more products could not be imported. Please check the CSV and try again.',
+        failedRow
+          ? `Row ${failedRow} could not be imported${detail ? `: ${detail}` : '.'} Rows before it were imported; fix that row and import again (already-imported Product IDs are updated, not duplicated).`
+          : 'One or more products could not be imported. Please check the CSV and try again.',
       )
     } finally {
       setImportingInventory(false)

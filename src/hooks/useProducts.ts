@@ -9,7 +9,8 @@ import type {
 export type ProductContextType = {
   products: Product[]
   loading: boolean
-  addProduct: (product: ProductDraft) => Promise<void>
+  /** Adds a product and returns the saved record (with its database id). */
+  addProduct: (product: ProductDraft) => Promise<Product>
   updateProduct: (product: Product) => Promise<void>
   deleteProduct: (id: string) => Promise<void>
   refreshProducts: () => Promise<void>
