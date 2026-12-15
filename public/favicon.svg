@@ -1,5 +1,1 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none">
-  <rect width="32" height="32" rx="8" fill="#14213d"/>
-  <rect x="22" y="4" width="6" height="6" rx="2" fill="#fca311"/>
-  <text x="16" y="22" text-anchor="middle" fill="#ffffff" font-family="system-ui,sans-serif" font-size="15" font-weight="700">S</text>
-</svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="SellerHQ"><rect width="512" height="512" rx="112" fill="#14213D"/><g transform="translate(116 132) scale(2.692)"><polygon points="12,46 52,46 40,26 2,32" fill="#FFFFFF" opacity=".72"/><polygon points="52,46 92,46 102,32 64,26" fill="#FFFFFF" opacity=".72"/><rect x="12" y="46" width="80" height="50" rx="5" fill="#FFFFFF"/><rect x="22" y="64" width="26" height="16" rx="2" fill="#FCA311"/><rect class="shq-px" x="47" y="11" width="11" height="11" fill="#FCA311"/><rect class="shq-px" x="62" y="0" width="7" height="7" fill="#FCA311"/></g></svg>

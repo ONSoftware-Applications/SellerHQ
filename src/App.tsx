@@ -21,6 +21,7 @@ import './styles/forecast-v2.css'
 import './styles/workspace-spacing-polish-v2.css'
 import './styles/relay-v2.css'
 import './styles/custom-statuses.css'
+import './styles/brand-2026.css'
 
 import { AuthProvider } from './context/AuthContext'
 import { BusinessProvider } from './context/BusinessContext'
