@@ -70,7 +70,7 @@ function AuthShell({
       <main className="auth-v2-form-side">
         <div className="auth-v2-card">
           <div className="auth-v2-mobile-brand">
-            <BrandMark size="md" />
+            <BrandMark size="md" tone="light" />
           </div>
           <header className="auth-v2-header">
             <h2>{title}</h2>
